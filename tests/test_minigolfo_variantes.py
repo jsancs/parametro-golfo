@@ -17,8 +17,8 @@ class TestCopyHead(unittest.TestCase):
         self.model = Qwen3CopyForCausalLM(config)
 
     def test_loss_matches_full_distribution(self):
-        tokens = torch.tensor([[1, 2, 2, 4, 1, 7]])
-        targets = torch.tensor([[2, 2, 4, 1, 7, -100]])
+        tokens = torch.tensor([[1, 2, 4, 2, 1, 7]])
+        targets = torch.tensor([[2, 4, 2, 1, 7, -100]])
         logits = self.model(tokens).logits
         torch.testing.assert_close(logits.logsumexp(dim=-1), torch.zeros_like(tokens, dtype=logits.dtype))
         expected = F.cross_entropy(logits.flatten(0, 1), targets.flatten())
