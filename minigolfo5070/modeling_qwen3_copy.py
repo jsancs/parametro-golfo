@@ -18,6 +18,44 @@ class Qwen3CopyForCausalLM(Qwen3ForCausalLM):
         nn.init.normal_(self.copy_key.weight, std=config.initializer_range)
         nn.init.zeros_(self.copy_gate.weight)
         nn.init.constant_(self.copy_gate.bias, -3.0)
+        if getattr(config, "suffix_copy", False):
+            self.suffix_score = nn.Parameter(torch.tensor([2.5, 2.5, 2.0, 1.0]))
+            self.suffix_gate = nn.Parameter(torch.tensor([0.3, 1.2, 1.0, 0.7]))
+        if getattr(config, "pair_dim", 0):
+            self.pairs = nn.ModuleList(nn.Embedding(n, config.pair_dim) for n in config.pair_sizes)
+            for table in self.pairs:
+                nn.init.normal_(table.weight, std=config.initializer_range)
+            self.pair_proj = nn.Linear(2 * config.pair_dim, config.hidden_size, bias=False)
+            self.pair_gate = nn.Parameter(torch.zeros(config.hidden_size))
+
+    def lexical_input(self, ids, attention_mask):
+        x = self.model.embed_tokens(ids)
+        valid = ids.ne(self.config.eos_token_id)
+        if attention_mask is not None:
+            valid &= attention_mask.bool()
+        pair_valid = F.pad(valid[:, :-1] & valid[:, 1:], (1, 0))
+        # A radix larger than the vocabulary and two coprime table sizes.
+        # DirectML rounds some int32 products above 2**24. Only compute its indices on CPU.
+        index_ids = ids.cpu() if ids.device.type == "privateuseone" else ids
+        pair = F.pad(index_ids[:, :-1].int(), (1, 0)) * 37313 + index_ids.int()
+        memory = torch.cat([table((pair % table.num_embeddings).to(ids.device, torch.long))
+                            for table in self.pairs], -1)
+        delta = self.pair_proj(memory) * self.pair_gate.sigmoid()
+        return x + delta.masked_fill(~pair_valid.unsqueeze(-1), 0.0)
+
+    def suffix_matches(self, ids, attention_mask):
+        """At (t,j), match the suffix ending at t with the one ending at j-1."""
+        visible = ids.ne(self.config.eos_token_id)
+        if attention_mask is not None:
+            visible &= attention_mask.bool()
+        tokens = ids.masked_fill(~visible, -1)
+        previous = F.pad(tokens, (1, 0), value=-1)[:, :-1]
+        same = (tokens[:, :, None] == previous[:, None, :]) & visible[:, :, None]
+        match = same
+        yield match
+        for _ in range(3):
+            match = same & F.pad(match[:, :-1, :-1], (1, 0, 1, 0))
+            yield match
 
     @can_return_tuple
     def forward(
@@ -31,7 +69,10 @@ class Qwen3CopyForCausalLM(Qwen3ForCausalLM):
             raise ValueError("The copy head requires the full input prefix (use_cache=False).")
         if attention_mask is not None and attention_mask.ndim != 2:
             raise ValueError("The copy head expects a two-dimensional attention mask.")
-        output = self.model(input_ids=input_ids, attention_mask=attention_mask,
+        if getattr(self.config, "pair_dim", 0):
+            inputs_embeds = self.lexical_input(input_ids, attention_mask)
+        output = self.model(input_ids=input_ids if inputs_embeds is None else None,
+                            inputs_embeds=inputs_embeds, attention_mask=attention_mask,
                             position_ids=position_ids, cache_position=cache_position,
                             use_cache=False, **kwargs)
         hidden = output.last_hidden_state
@@ -50,9 +91,14 @@ class Qwen3CopyForCausalLM(Qwen3ForCausalLM):
         keys = self.copy_key(hidden)
         scores = (self.copy_query(queries) @ keys.transpose(1, 2)).float()
         scores = scores * (self.config.copy_head_dim ** -0.5)
+        gate = self.copy_gate(queries).float().squeeze(-1)
+        if getattr(self.config, "suffix_copy", False):
+            for i, match in enumerate(self.suffix_matches(input_ids, attention_mask)):
+                hit = match[:, indices, :] & valid
+                scores = scores + self.suffix_score[i] * hit.float()
+                gate = gate + self.suffix_gate[i] * hit.any(dim=-1).float()
         scores = scores.masked_fill(~valid, torch.finfo(scores.dtype).min)
         weights = scores.softmax(dim=-1).masked_fill(~valid, 0.0)
-        gate = self.copy_gate(queries).float().squeeze(-1)
         has_history = valid.any(dim=-1)
         log_vocab_weight = F.logsigmoid(-gate).masked_fill(~has_history, 0.0)
         log_copy_weight = F.logsigmoid(gate).masked_fill(~has_history, -torch.inf)

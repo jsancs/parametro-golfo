@@ -1,5 +1,7 @@
 # Minigolfo en una RTX 5070
 
+Para el siguiente entrenamiento, consulta **[Eco con pares](ECO.md)**. Incluye comandos CUDA, reanudación, presupuesto y evaluación de los cinco cortes. El control original y sus variantes se reproducen a continuación.
+
 El candidato es un Qwen3 denso inicializado desde cero. Tiene 15 capas, ancho 640, 10 cabezas de consulta y 2 de clave/valor de 64 dimensiones, SwiGLU de 1.792, pre-RMSNorm, QK-Norm y RoPE de base 10.000. La cabeza del vocabulario comparte pesos con el embedding. El contexto es de 1.000 tokens.
 
 Las 15 capas distribuyen el cómputo en más bloques que el GPT de referencia. GQA reduce las proyecciones de clave y valor, lo que permite dedicar más parámetros al MLP. Muon se aplica a las matrices de los bloques y AdamW a los embeddings y las escalas de normalización. Es una comparación de recetas completas. La migración a una arquitectura nativa de Transformers permite evaluar y verificar los pesos con las herramientas del proyecto.

@@ -94,22 +94,27 @@ def normuon_scale(update, gradient, state):
 
 
 def build_optimizers(model, recipe, fused):
-    matrices, embedding, scales = [], [], []
+    matrices, embedding, scales, pairs = [], [], [], []
     for name, parameter in model.named_parameters():
         if parameter.ndim < 2:
             scales.append(parameter)
         elif name == "model.embed_tokens.weight":
             embedding.append(parameter)
+        elif name.startswith("pairs."):
+            pairs.append(parameter)
         else:
             matrices.append((name, parameter))
-    if recipe in ("muon", "normuon"):
+    if recipe in ("muon", "normuon", "eco"):
+        eco = recipe == "eco"
         groups = [
-            dict(params=embedding, lr=0.0025, weight_decay=0.1),
+            dict(params=embedding, lr=0.0035 if eco else 0.0025, weight_decay=0.1),
             dict(params=scales, lr=0.008, weight_decay=0.0),
         ]
+        if pairs:
+            groups.append(dict(params=pairs, lr=0.006, weight_decay=0.0))
         return [
-            torch.optim.AdamW(groups, betas=(0.9, 0.96), fused=fused),
-            Muon(matrices, normuon=recipe == "normuon"),
+            torch.optim.AdamW(groups, betas=(0.9, 0.96 ** 0.25 if eco else 0.96), fused=fused),
+            Muon(matrices, lr=0.010 if eco else 0.014, normuon=recipe == "normuon"),
         ]
     groups = [
         dict(params=[param for _, param in matrices] + embedding,
@@ -119,12 +124,17 @@ def build_optimizers(model, recipe, fused):
     return [torch.optim.AdamW(groups, betas=(0.9, 0.95), fused=fused)]
 
 
-def lr_scale(step, total, recipe):
+def warmup_steps(total, recipe):
     warmup = max(round(total * 0.02), 1)
+    return min(warmup, 30) if recipe == "eco" else warmup
+
+
+def lr_scale(step, total, recipe):
+    warmup = warmup_steps(total, recipe)
     if step < warmup:
         return (step + 1) / warmup
     progress = step / max(total - 1, 1)
-    if recipe in ("muon", "normuon"):
+    if recipe in ("muon", "normuon", "eco"):
         return min(1.0, 0.03 + 0.97 * (1 - progress) / 0.45)
     progress = (step - warmup) / max(total - warmup - 1, 1)
     return 0.1 + 0.45 * (1 + math.cos(math.pi * progress))
