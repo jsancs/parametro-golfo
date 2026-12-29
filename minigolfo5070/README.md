@@ -48,6 +48,20 @@ El entrenamiento ocupa cerca de 3 GB de disco entre los cinco modelos, el estado
 
 El evaluador usa el prefijo EOS (`prefix_token_id=1`) y calcula el BPB de los 600 documentos, los cuatro BPB por lengua y el agregado oficial. Deja los JSON originales en `eval_bpb`, junto con `evolucion_bpb.json` y `tabla_bpb.md`. El valor que debe bajar es **1,1688 BPB ponderado**.
 
+## Variantes sobre Qwen3 + Muon
+
+Las dos variantes usan la misma inicialización del tronco, 500 M de tokens en orden, lote efectivo de 100 filas y calendario de LR que el [envío de control](https://github.com/cervanteslabs/parametro-golfo/pull/69). Evalúa los cinco cortes en FP32, con el tokenizador y el prefijo EOS oficiales.
+
+- `--variante normuon` divide las consultas en dos grupos de cinco cabezas y las claves en dos grupos de una cabeza. Escala la actualización con la raíz cuarta inversa de un segundo momento del gradiente (β₂ = 0,95), por columnas en la expansión del MLP y por filas en las demás matrices. Restaura la norma de cada actualización y mantiene las tasas y momentum del control. La normalización se inspira en [NorMuon V4](https://github.com/cervanteslabs/parametro-golfo/pull/67).
+- `--variante copia` mezcla la distribución del vocabulario con una cabeza de copia causal de ancho 64. La cabeza asigna probabilidad a los tokens visibles del documento y reinicia al llegar a EOS. Una puerta aprendida regula la mezcla. El checkpoint incluye el adaptador de Transformers y se evalúa con `trust_remote_code=True`. La idea se inspira en [Cauce](https://github.com/cervanteslabs/parametro-golfo/pull/37) y [Pointer Sentinel](https://arxiv.org/abs/1609.07843).
+
+```bash
+python minigolfo5070/train.py --variante normuon --microbatch 10
+python minigolfo5070/train.py --variante copia --microbatch 10
+python evals/bpb_heldout/tools/evaluar_ejecucion.py resultados/minigolfo5070/final-normuon-s101 --device cuda:0 --batch-size 4 --model-args-extra dtype=float32
+python evals/bpb_heldout/tools/evaluar_ejecucion.py resultados/minigolfo5070/final-copia-s101 --device cuda:0 --batch-size 4 --model-args-extra dtype=float32,trust_remote_code=True
+```
+
 Para publicar, sube los cinco directorios `ck_010` a `ck_100` a un repositorio de modelos en Hugging Face. Completa los campos pendientes de `envio.json` con los autores, el commit público del código, la revisión de los pesos y el aporte respecto al baseline. Ejecuta `python leaderboard/generar.py --comprobar leaderboard/envios/SEMANA/qwen3-muon-5070` y sigue la [guía del leaderboard](../leaderboard/README.md). La PR del leaderboard solo incluye la carpeta del envío.
 
 Para repetir una de las mejores propuestas con tres semillas, añade `--semilla 102` y `--semilla 103` en sendas ejecuciones y evalúa sus salidas `final-muon-s102` y `final-muon-s103` por separado.

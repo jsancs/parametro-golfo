@@ -16,19 +16,27 @@ class Muon(torch.optim.Optimizer):
     Muon algorithm (Keller Jordan et al., https://github.com/KellerJordan/Muon).
     """
 
-    def __init__(self, parameters, lr=0.014):
+    def __init__(self, parameters, lr=0.014, *, normuon=False):
         by_shape = defaultdict(list)
-        for param in parameters:
-            by_shape[tuple(param.shape)].append(param)
-        groups = [dict(params=params) for params in by_shape.values()]
-        super().__init__(groups, dict(lr=lr, momentum=0.95, weight_decay=0.02))
+        for name, param in parameters:
+            qk = name.endswith((".q_proj.weight", ".k_proj.weight"))
+            partitions = 2 if normuon and qk else 1
+            by_shape[(tuple(param.shape), partitions)].append(param)
+        groups = [dict(params=params, partitions=partitions)
+                  for (_, partitions), params in by_shape.items()]
+        super().__init__(groups, dict(lr=lr, momentum=0.95, weight_decay=0.02, normuon=normuon))
 
     def flops_per_step(self):
         cost = 0
         for group in self.param_groups:
             params = group["params"]
-            a, b = sorted(params[0].shape)
-            cost += len(params) * 2 * NS_STEPS * a * a * (2 * b + a)
+            partitions = group["partitions"]
+            rows, cols = params[0].shape
+            a, b = sorted((rows // partitions, cols))
+            cost += len(params) * partitions * 2 * NS_STEPS * a * a * (2 * b + a)
+            if group["normuon"]:
+                # Conservative allowance for moment reductions and norm restoration.
+                cost += len(params) * (16 * rows * cols + 32 * max(rows, cols))
         return cost
 
     @torch.no_grad()
@@ -46,7 +54,10 @@ class Muon(torch.optim.Optimizer):
             velocity = buffer["velocity"]
             velocity.lerp_(gradient, 1 - momentum)
             update = gradient.lerp_(velocity, momentum)
-            if rows > cols:
+            partitions = group["partitions"]
+            group_rows = rows // partitions
+            update = update.reshape(-1, group_rows, cols)
+            if group_rows > cols:
                 update = update.mT
             update = update / (update.norm(dim=(-2, -1), keepdim=True) + 1e-7)
             if update.is_cuda:
@@ -55,11 +66,31 @@ class Muon(torch.optim.Optimizer):
                 gram = update @ update.mT
                 polynomial = torch.baddbmm(gram, gram, gram, beta=-4.775, alpha=2.0315)
                 update = torch.baddbmm(update, polynomial, update, beta=3.4445)
-            if rows > cols:
+            if group_rows > cols:
                 update = update.mT
+            update = update.reshape_as(gradient)
+            if group["normuon"]:
+                update = normuon_scale(update.float(), gradient, buffer)
             alpha = -lr * max(1.0, math.sqrt(rows / cols))
             for param, direction in zip(params, update.unbind(), strict=True):
                 param.mul_(1 - lr * group["weight_decay"]).add_(direction, alpha=alpha)
+
+
+def normuon_scale(update, gradient, state):
+    """Apply NorMuon V4's fourth-root gradient scaling, preserving each matrix norm."""
+    columns = update.size(-2) > update.size(-1)
+    if columns:
+        update, gradient = update.mT, gradient.mT
+    moment = gradient.square().mean(dim=-1, keepdim=True)
+    if "variance" not in state:
+        state["variance"] = torch.zeros_like(moment)
+    variance = state["variance"]
+    variance.lerp_(moment, 0.05)
+    before = update.norm(dim=(-2, -1), keepdim=True)
+    floor = variance.mean(dim=-2, keepdim=True) * 1e-4
+    update.mul_(variance.maximum(floor).clamp_min_(1e-30).pow_(-0.25))
+    update.mul_(before / update.norm(dim=(-2, -1), keepdim=True).clamp_min_(1e-30))
+    return update.mT if columns else update
 
 
 def build_optimizers(model, recipe, fused):
@@ -70,18 +101,19 @@ def build_optimizers(model, recipe, fused):
         elif name == "model.embed_tokens.weight":
             embedding.append(parameter)
         else:
-            matrices.append(parameter)
-    if recipe == "muon":
+            matrices.append((name, parameter))
+    if recipe in ("muon", "normuon"):
         groups = [
             dict(params=embedding, lr=0.0025, weight_decay=0.1),
             dict(params=scales, lr=0.008, weight_decay=0.0),
         ]
         return [
             torch.optim.AdamW(groups, betas=(0.9, 0.96), fused=fused),
-            Muon(matrices),
+            Muon(matrices, normuon=recipe == "normuon"),
         ]
     groups = [
-        dict(params=matrices + embedding, lr=6e-4 if recipe == "baseline" else 0.0015, weight_decay=0.1),
+        dict(params=[param for _, param in matrices] + embedding,
+             lr=6e-4 if recipe == "baseline" else 0.0015, weight_decay=0.1),
         dict(params=scales, lr=6e-4 if recipe == "baseline" else 0.0015, weight_decay=0.0),
     ]
     return [torch.optim.AdamW(groups, betas=(0.9, 0.95), fused=fused)]
@@ -92,7 +124,7 @@ def lr_scale(step, total, recipe):
     if step < warmup:
         return (step + 1) / warmup
     progress = step / max(total - 1, 1)
-    if recipe == "muon":
+    if recipe in ("muon", "normuon"):
         return min(1.0, 0.03 + 0.97 * (1 - progress) / 0.45)
     progress = (step - warmup) / max(total - warmup - 1, 1)
     return 0.1 + 0.45 * (1 + math.cos(math.pi * progress))

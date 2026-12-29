@@ -26,6 +26,7 @@ if not __package__:
 
 from baseline.model import GPT
 from baseline.train import CHECKPOINTS, CTX, DATASET, REVISION, VOCAB, save_hf as save_baseline_hf
+from minigolfo5070.modeling_qwen3_copy import Qwen3CopyForCausalLM
 from minigolfo5070.optim import Muon, build_optimizers, lr_scale
 
 
@@ -44,6 +45,7 @@ FULL = dict(hidden_size=640, intermediate_size=1792, num_hidden_layers=15,
 SMALL = dict(hidden_size=192, intermediate_size=512, num_hidden_layers=4,
              num_attention_heads=6, num_key_value_heads=2, head_dim=32)
 CONTROL = dict(layers=4, width=192, heads=6, mlp=768)
+COPY_DIM = 64
 
 
 def parse_args():
@@ -58,16 +60,19 @@ def parse_args():
     parser.add_argument("--pasos", type=int, help="ejecución corta, con calendario propio")
     parser.add_argument("--hasta", type=int, help="pausa en este paso conservando el calendario")
     parser.add_argument("--adamw-local", action="store_true", help="ablación de Muon para qwen-local")
+    parser.add_argument("--variante", choices=("muon", "normuon", "copia"), default="muon")
     parser.add_argument("--presupuesto", action="store_true", help="muestra el plan sin datos ni GPU")
     parser.add_argument("--compile", action="store_true", help="compila el forward de CUDA (opcional)")
     args = parser.parse_args()
     final = args.perfil == "final"
     args.lote = BATCH if final else 8
     args.total = args.pasos if args.pasos is not None else (ROWS // BATCH if final else 64)
-    args.receta = {"final": "muon", "qwen-local": "muon", "gpt-local": "baseline"}[args.perfil]
+    args.receta = "baseline" if args.perfil == "gpt-local" else args.variante
+    if args.perfil == "gpt-local" and args.variante != "muon":
+        parser.error("--variante requiere un perfil Qwen3")
     if args.adamw_local:
-        if args.perfil != "qwen-local":
-            parser.error("--adamw-local requiere --perfil qwen-local")
+        if args.perfil != "qwen-local" or args.variante != "muon":
+            parser.error("--adamw-local requiere --perfil qwen-local sin otra variante")
         args.receta = "adamw"
     max_steps = ROWS // BATCH if final else HOLDOUT_START // args.lote
     if not 1 <= args.total <= max_steps:
@@ -116,7 +121,7 @@ def load_rows(path, count):
     return result
 
 
-def make_model(profile):
+def make_model(profile, variant="muon"):
     if profile == "gpt-local":
         return GPT(VOCAB, **CONTROL, context=CTX)
     spec = FULL if profile == "final" else SMALL
@@ -130,6 +135,11 @@ def make_model(profile):
     for layer in model.model.layers:
         for projection in (layer.self_attn.o_proj, layer.mlp.down_proj):
             torch.nn.init.normal_(projection.weight, std=residual_std)
+    if variant == "copia":
+        config.copy_head_dim = COPY_DIM
+        copy = Qwen3CopyForCausalLM(config)
+        copy.model.load_state_dict(model.model.state_dict())
+        model = copy
     return model
 
 
@@ -142,11 +152,16 @@ def budget(model, args, optimizers):
     dense = 6 * params * tokens
     attention = 12 * width * layers * CTX * tokens
     muon = sum(opt.flops_per_step() for opt in optimizers if isinstance(opt, Muon)) * args.total
-    total = dense + attention + muon
+    # Forward and both backward matrix products, plus the score and mixture operations.
+    copy = (6 * COPY_DIM + 32) * CTX * tokens if args.variante == "copia" else 0
+    total = dense + attention + muon + copy
     if total > BUDGET:
         raise ValueError(f"Presupuesto excedido: {total:,} > {BUDGET:,}")
-    return dict(parametros=params, parametros_activos=params, tokens=tokens, flops=total,
-                flops_6nd=dense, flops_atencion_cuadrada=attention, flops_muon=muon)
+    result = dict(parametros=params, parametros_activos=params, tokens=tokens, flops=total,
+                  flops_6nd=dense, flops_atencion_cuadrada=attention, flops_muon=muon)
+    if copy:
+        result["flops_cabeza_copia"] = copy
+    return result
 
 
 def checkpoint_cuts(total):
@@ -199,12 +214,6 @@ def save_checkpoint(model, args, name):
     temp.rename(path)
 
 
-def logits(model, tokens, profile):
-    if profile == "gpt-local":
-        return model(tokens)
-    return model(tokens).logits
-
-
 def get_device(name):
     if name == "directml":
         import torch_directml
@@ -216,9 +225,17 @@ def get_device(name):
     return torch.device("cpu"), None
 
 
-def loss_on_batch(forward, chunk):
-    predictions = forward(chunk[:, :-1])
-    return F.cross_entropy(predictions.float().flatten(0, 1), chunk[:, 1:].reshape(-1))
+def loss_on_batch(model, chunk, profile, variant):
+    inputs, targets = chunk[:, :-1], chunk[:, 1:]
+    if variant == "copia":
+        return model(inputs, shift_labels=targets, loss_only=True).loss
+    predictions = model(inputs)
+    logits = predictions if profile == "gpt-local" else predictions.logits
+    return F.cross_entropy(logits.float().flatten(0, 1), targets.reshape(-1))
+
+
+def make_optimizers(model, args, fused):
+    return build_optimizers(model, "muon" if args.variante == "copia" else args.receta, fused)
 
 
 def stats(args, config, done, seconds, gpu, peak):
@@ -234,9 +251,9 @@ def stats(args, config, done, seconds, gpu, peak):
         pasos=done, gpu=gpu, segundos=seconds, horas_gpu=seconds / 3600 if gpu else None,
         vram_max_gb=peak, tokens_por_s=done * args.lote * CTX / seconds,
         dataset=DATASET, revision=REVISION, torch=str(torch.__version__),
-        como_se_cuentan_los_flops=FLOPS_METHOD,
+        como_se_cuentan_los_flops=config["metodo_flops"],
         hiperparametros={
-            "modelo": config["modelo"], "optimizador": args.receta, "lr_max": config["lr_max"],
+            "modelo": config["modelo"], "optimizador": config["optimizador"], "lr_max": config["lr_max"],
             "lote": args.lote, "microbatch": args.microbatch, "contexto": CTX,
             "precision": "bf16" if args.dispositivo == "cuda" else "fp32",
         },
@@ -249,9 +266,9 @@ def main():
         raise RuntimeError("Este entrenador usa un único proceso.")
     torch.manual_seed(args.semilla)
     torch.set_num_threads(args.hilos)
-    model = make_model(args.perfil)
+    model = make_model(args.perfil, args.variante)
     if args.presupuesto:
-        print(json.dumps(budget(model, args, build_optimizers(model, args.receta, False)), indent=2))
+        print(json.dumps(budget(model, args, make_optimizers(model, args, False)), indent=2))
         return
     args.salida.mkdir(parents=True, exist_ok=True)
     lock = args.salida / ".entrenamiento.lock"
@@ -269,20 +286,29 @@ def train(args, model, lock):
         model.tie_weights()
         if model.lm_head.weight is not model.model.embed_tokens.weight:
             raise RuntimeError("La cabeza y el embedding deben compartir pesos.")
-    optimizers = build_optimizers(model, args.receta, device.type == "cuda")
+    optimizers = make_optimizers(model, args, device.type == "cuda")
     compute = budget(model, args, optimizers)
     peaks = [[group["lr"] for group in opt.param_groups] for opt in optimizers]
+    model_spec = dict(CONTROL if args.perfil == "gpt-local" else FULL if args.perfil == "final" else SMALL)
+    method = FLOPS_METHOD
+    if args.variante == "copia":
+        model_spec["copy_head_dim"] = COPY_DIM
+        method += " + (6 × ancho de copia + 32) × contexto × D para la cabeza de copia"
+    if args.variante == "normuon":
+        method += " con Q y K partidos por la mitad y una reserva para el segundo momento y las normas"
     config = dict(
         perfil=args.perfil, receta=args.receta, semilla=args.semilla, dispositivo=args.dispositivo,
+        optimizador="muon" if args.variante == "copia" else args.receta, metodo_flops=method,
         gpu=gpu, microbatch=args.microbatch, lote=args.lote, contexto=CTX,
         pasos=args.total, prueba=args.pasos is not None, compile=args.compile,
         torch=str(torch.__version__), dataset=DATASET, revision=REVISION, data_sha256=DATA_SHA,
         tokenizer_sha256=TOKENIZER_SHA, lr_max=peaks, compute=compute,
         transformers=transformers.__version__, hilos=args.hilos,
-        modelo=CONTROL if args.perfil == "gpt-local" else FULL if args.perfil == "final" else SMALL,
+        modelo=model_spec,
         cortes={str(step): name for step, name in checkpoint_cuts(args.total).items()},
         codigo={p.relative_to(ROOT).as_posix(): sha256(p) for p in (
             Path(__file__).resolve(), Path(__file__).with_name("optim.py"),
+            Path(__file__).with_name("modeling_qwen3_copy.py"),
             ROOT / "baseline" / "model.py", ROOT / "baseline" / "train.py",
         )},
     )
@@ -321,9 +347,9 @@ def train(args, model, lock):
     count = stop * args.lote
     local = args.perfil != "final"
     rows = load_rows(path, HOLDOUT_START + HOLDOUT_ROWS if local else count)
-    forward = lambda tokens: logits(model, tokens, args.perfil)
+    batch_loss = lambda chunk: loss_on_batch(model, chunk, args.perfil, args.variante)
     if args.compile:
-        forward = torch.compile(forward)
+        batch_loss = torch.compile(batch_loss)
 
     def precision():
         if device.type == "cuda":
@@ -346,7 +372,7 @@ def train(args, model, lock):
     t0 = time.perf_counter()
     with log_path.open("a", encoding="utf-8") as log:
         for step in range(start, stop):
-            scale = lr_scale(step, args.total, args.receta)
+            scale = lr_scale(step, args.total, config["optimizador"])
             for opt, peak_rates in zip(optimizers, peaks, strict=True):
                 opt.zero_grad(set_to_none=True)
                 for group, peak_lr in zip(opt.param_groups, peak_rates, strict=True):
@@ -357,7 +383,7 @@ def train(args, model, lock):
             losses = []
             for part in batch.split(args.microbatch):
                 with precision():
-                    loss = loss_on_batch(forward, part.to(device)) * (len(part) / args.lote)
+                    loss = batch_loss(part.to(device)) * (len(part) / args.lote)
                 loss.backward()
                 losses.append(loss.detach())
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True,
@@ -389,7 +415,7 @@ def train(args, model, lock):
         validation = torch.from_numpy(rows[HOLDOUT_START:HOLDOUT_START + HOLDOUT_ROWS].astype(np.int64))
         with torch.no_grad(), precision():
             summary["perdida_validacion_local"] = sum(
-                loss_on_batch(forward, part.to(device)).item() * len(part)
+                batch_loss(part.to(device)).item() * len(part)
                 for part in validation.split(args.microbatch)
             ) / len(validation)
     write_json(out / "resumen.json", summary)
