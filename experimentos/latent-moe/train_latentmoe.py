@@ -550,6 +550,26 @@ def run_training(args: argparse.Namespace) -> dict:
     attnres_q_grad_peak = 0.0
     attnres_ent_min_seen = 1.0
     last_attnres_diag = None
+    if cfg.block_attnres and start_step > 0 and (args.out / "log.jsonl").is_file():
+        for raw_ln in (args.out / "log.jsonl").read_text(encoding="utf-8").splitlines():
+            raw_ln = raw_ln.strip()
+            if not raw_ln:
+                continue
+            try:
+                prev_rec = json.loads(raw_ln)
+            except json.JSONDecodeError:
+                continue
+            if int(prev_rec.get("step", 0)) > start_step:
+                continue
+            prev_diag = prev_rec.get("attnres_diag")
+            if isinstance(prev_diag, dict):
+                qg = prev_diag.get("q_grad_l2_preclip", prev_diag.get("q_grad_l2"))
+                if qg is not None:
+                    attnres_q_grad_peak = max(attnres_q_grad_peak, float(qg))
+                emin = prev_diag.get("mix_ent_norm_min")
+                if emin is not None:
+                    attnres_ent_min_seen = min(attnres_ent_min_seen, float(emin))
+                last_attnres_diag = prev_diag
 
     with (args.out / "log.jsonl").open("a" if start_step > 0 else "w", buffering=1, encoding="utf-8") as stream:
         for i in range(start_step, steps):

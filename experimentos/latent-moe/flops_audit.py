@@ -102,17 +102,10 @@ def audit_flops(
     # Periodic 1-row forward-only diagnostic pass on log steps (ceil(row_flops_causal / 3) per diag step)
     attnres_diag_flops = ((row_flops_causal + 2) // 3) * int(diag_steps) if diag_steps > 0 else 0
 
-    flops_extended = (
-        model_and_attn_flops
-        + canon_flops
-        + opt_flops
-        + ema_flops
-        + idx_flops
-        + rosa_flops
-        + pre_up_rmsnorm_flops
-        + attnres_diag_flops
-    )
+    flops_extended = model_and_attn_flops + canon_flops + opt_flops + ema_flops + idx_flops + rosa_flops
+    flops_extended_with_extras = flops_extended + pre_up_rmsnorm_flops + attnres_diag_flops
     flops_6nd = 6 * n_act * tokens
+    flops_reported = max(flops_6nd, flops_extended_with_extras)
 
     return {
         "parametros": p_info,
@@ -122,9 +115,10 @@ def audit_flops(
         "seq_len": seq_len,
         "flops_6nd_active": flops_6nd,
         "flops_extended_causal": flops_extended,
-        "flops_reported": max(flops_6nd, flops_extended),
-        "within_minigolfo_cap": max(flops_6nd, flops_extended) <= MINIGOLFO_CAP,
-        "margin_pct": round(100.0 * (1.0 - max(flops_6nd, flops_extended) / MINIGOLFO_CAP), 3),
+        "flops_extended_with_extras": flops_extended_with_extras,
+        "flops_reported": flops_reported,
+        "within_minigolfo_cap": flops_reported <= MINIGOLFO_CAP,
+        "margin_pct": round(100.0 * (1.0 - flops_reported / MINIGOLFO_CAP), 3),
         "breakdown": {
             "row_flops_math": row_flops_math,
             "row_flops_causal": row_flops_causal,
