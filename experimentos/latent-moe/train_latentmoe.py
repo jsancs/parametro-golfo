@@ -385,6 +385,7 @@ def build_optimizer_for_preset(preset: str, net: LatentMoEForCausalLM, args: arg
     return NorMuonV4Optim(
         net, batch=args.batch, lr_matrix=args.lr_matrix, lr_tokens=args.lr_tokens,
         lr_pairs=args.lr_pairs, lr_head=args.lr_head, lr_scalar=args.lr_scalar,
+        lr_attnres_q=args.lr_attnres_q,
         wd_matrix=args.wd_matrix, wd_tokens=args.wd_tokens, wd_pairs=args.wd_pairs,
         wd_head=args.wd_head, ns_iters=5, expert_ns_iters=3,
         warmup=max(1, round(30 * (25.0 / args.batch))),
@@ -413,6 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lr-pairs", type=float, default=0.008)
     ap.add_argument("--lr-head", type=float, default=0.0016)
     ap.add_argument("--lr-scalar", type=float, default=0.006)
+    ap.add_argument("--lr-attnres-q", type=float, default=None, help="Dedicated LR for Block AttnRes queries attnres_q_* (defaults to --lr-scalar)")
     ap.add_argument("--wd-matrix", type=float, default=0.02)
     ap.add_argument("--wd-tokens", type=float, default=0.0)
     ap.add_argument("--wd-pairs", type=float, default=0.0)
@@ -487,8 +489,17 @@ def run_training(args: argparse.Namespace) -> dict:
     use_ema = ema_rate > 0.0
     ema = {k: v.clone() for k, v in net.state_dict().items()} if use_ema else None
 
+    cut_pcts = [int(x) for x in args.cuts.split(",") if x.strip()]
+    cuts = {max(1, steps * p // 100): p for p in cut_pcts}
+    branch_step = max(1, steps * args.save_branch_pct // 100) if args.save_branch_pct > 0 else -1
+    diag_steps = (
+        sum(1 for s in range(1, steps + 1) if (s <= 3 or s % 100 == 0 or s in cuts or s == steps))
+        if cfg.block_attnres
+        else 0
+    )
+
     # Audit exact FLOPs for this run (strictly <= 3e17!)
-    budget_run = audit_flops(net, opt, batch, steps, SEQ_LEN, device, use_ema=use_ema)
+    budget_run = audit_flops(net, opt, batch, steps, SEQ_LEN, device, use_ema=use_ema, diag_steps=diag_steps)
     print("BUDGET_RUN:", json.dumps(budget_run), flush=True)
     cap = 297_000_000_000_000_000 if args.preset in ("latentmoe_a25", "latentmoe_a2") else MINIGOLFO_CAP
     if budget_run["flops_reported"] > cap:
@@ -503,16 +514,13 @@ def run_training(args: argparse.Namespace) -> dict:
         start_step, elapsed_prev = load_snapshot(args.branch_from, net, ema, opt, device)
         print(f"BRANCHED from {args.branch_from} at step {start_step}/{steps} (elapsed_prev={elapsed_prev:.1f}s)", flush=True)
 
-    cut_pcts = [int(x) for x in args.cuts.split(",") if x.strip()]
-    cuts = {max(1, steps * p // 100): p for p in cut_pcts}
-    branch_step = max(1, steps * args.save_branch_pct // 100) if args.save_branch_pct > 0 else -1
-
     use_compile = (not args.no_compile) and device.startswith("cuda")
     obj_fn = torch.compile(net.objective, dynamic=False) if use_compile else net.objective
 
     meta = {
         "preset": args.preset,
         "optimizer": opt_kind,
+        "lr_attnres_q": args.lr_attnres_q if args.lr_attnres_q is not None else args.lr_scalar,
         "use_ema": use_ema,
         "ema_rate": ema_rate,
         "smooth_ramp": args.smooth_ramp,
@@ -539,6 +547,9 @@ def run_training(args: argparse.Namespace) -> dict:
     cum_real_toks = 0.0
     win_real_assign = 0.0
     win_real_toks = 0.0
+    attnres_q_grad_peak = 0.0
+    attnres_ent_min_seen = 1.0
+    last_attnres_diag = None
 
     with (args.out / "log.jsonl").open("a" if start_step > 0 else "w", buffering=1, encoding="utf-8") as stream:
         for i in range(start_step, steps):
@@ -589,6 +600,26 @@ def run_training(args: argparse.Namespace) -> dict:
                     lang_sum[int(lv)] += float(nv)
                     lang_cnt[int(lv)] += 1
 
+            is_log_step = (step <= 3 or step % 100 == 0 or step in cuts or step == steps)
+            attnres_q_stats = None
+            if cfg.block_attnres and is_log_step:
+                with torch.no_grad():
+                    q_params = [net.attnres_q_attn, net.attnres_q_mlp, net.attnres_q_out]
+                    g_sq = 0.0
+                    g_row_max = 0.0
+                    for qp in q_params:
+                        if qp.grad is not None:
+                            gf = qp.grad.detach().float()
+                            g_sq += float(gf.pow(2).sum().item())
+                            row_n = gf.norm(dim=-1)
+                            g_row_max = max(g_row_max, float(row_n.max().item()))
+                    q_g_l2 = math.sqrt(g_sq)
+                    attnres_q_grad_peak = max(attnres_q_grad_peak, q_g_l2)
+                    attnres_q_stats = {
+                        "q_grad_l2_preclip": round(q_g_l2, 4),
+                        "q_grad_row_max_preclip": round(g_row_max, 4),
+                    }
+
             grad = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, error_if_nonfinite=True)
             lr = opt.step(i, steps)
             if cfg.moe_layers:
@@ -619,7 +650,7 @@ def run_training(args: argparse.Namespace) -> dict:
                 save_snapshot(b_path, step, elapsed_prev + (time.monotonic() - t0), net, ema, opt)
                 print(f"Saved cooldown branch snapshot at step {step}/{steps} -> {b_path}", flush=True)
 
-            if step <= 3 or step % 100 == 0 or step in cuts or step == steps:
+            if is_log_step:
                 if device.startswith("cuda"):
                     torch.cuda.synchronize()
                 elapsed = elapsed_prev + (time.monotonic() - t0)
@@ -640,6 +671,23 @@ def run_training(args: argparse.Namespace) -> dict:
                         2,
                     ),
                 }
+                if cfg.block_attnres:
+                    diag = dict(attnres_q_stats or {})
+                    with torch.no_grad():
+                        q_params = [net.attnres_q_attn, net.attnres_q_mlp, net.attnres_q_out]
+                        p_sq = sum(float(qp.detach().float().pow(2).sum().item()) for qp in q_params)
+                        p_abs_max = max(float(qp.detach().float().abs().max().item()) for qp in q_params)
+                    diag["q_param_l2_poststep"] = round(math.sqrt(p_sq), 4)
+                    diag["q_param_abs_max_poststep"] = round(p_abs_max, 4)
+                    diag["mix_sample_rows"] = 1
+                    diag["timing"] = "q_grad=pre_clip; q_param+mix=post_step"
+                    with torch.autocast(device, torch.bfloat16) if device.startswith("cuda") else torch.no_grad():
+                        mix_diag = net.collect_attnres_diagnostics(b_tok[:1, :-1])
+                    if mix_diag is not None:
+                        diag.update(mix_diag)
+                        attnres_ent_min_seen = min(attnres_ent_min_seen, float(mix_diag["mix_ent_norm_min"]))
+                    rec["attnres_diag"] = diag
+                    last_attnres_diag = diag
                 if cfg.moe_null_experts > 0 and win_real_toks > 0:
                     rec["real_k_mean"] = round(win_real_assign / win_real_toks, 3)
                     win_real_assign, win_real_toks = 0.0, 0.0
@@ -687,6 +735,12 @@ def run_training(args: argparse.Namespace) -> dict:
     }
     if cfg.moe_null_experts > 0 and cum_real_toks > 0:
         summary["null_experts_runtime_real_k_mean"] = round(cum_real_assign / cum_real_toks, 4)
+    if cfg.block_attnres:
+        summary["attnres_diag_summary"] = {
+            "q_grad_l2_peak": round(attnres_q_grad_peak, 4),
+            "mix_ent_norm_min_seen": round(attnres_ent_min_seen, 4),
+            "final": last_attnres_diag,
+        }
     (args.out / "resumen.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     del net, ema, opt

@@ -72,6 +72,7 @@ class LatentMoEConfig(PretrainedConfig):
         moe_latent_dim: int = 0,
         moe_latent_norm: bool = False,
         moe_latent_up_norm: bool = False,     # Kimi K3 Stable LatentMoE: RMSNorm before latent_up
+        moe_latent_stable_init: bool | None = None,  # None preserves legacy behavior (follows moe_latent_up_norm)
         moe_quantile_balance: bool = False,   # Kimi K3 Stable LatentMoE: loss-free quantile router balancing
         situglu_beta1: float = 4.0,
         situglu_beta2: float = 25.0,
@@ -162,6 +163,7 @@ class LatentMoEConfig(PretrainedConfig):
         self.moe_latent_dim = moe_latent_dim
         self.moe_latent_norm = moe_latent_norm
         self.moe_latent_up_norm = moe_latent_up_norm
+        self.moe_latent_stable_init = moe_latent_stable_init
         self.moe_quantile_balance = moe_quantile_balance
         self.situglu_beta1 = situglu_beta1
         self.situglu_beta2 = situglu_beta2
@@ -428,6 +430,7 @@ def _attnres_read(
     blocks: list[torch.Tensor],
     partial: torch.Tensor | None,
     query: torch.Tensor,
+    stats_out: list[dict[str, float]] | None = None,
 ) -> torch.Tensor:
     """Block Attention Residuals (Kimi Team, 2026, arXiv:2603.15031): depth-wise softmax attention."""
     cands = blocks if partial is None else [*blocks, partial]
@@ -436,8 +439,22 @@ def _attnres_read(
     v = torch.stack(cands, dim=0)  # [N_blk, B, T, d]
     k = rms_norm(v).float()
     logits = (k * query.float()).sum(dim=-1)  # [N_blk, B, T]
-    weights = logits.softmax(dim=0).to(v.dtype)
-    return (weights.unsqueeze(-1) * v).sum(dim=0)
+    weights_f = logits.softmax(dim=0)
+    if stats_out is not None:
+        with torch.no_grad():
+            n_blk = weights_f.size(0)
+            ent = -(weights_f * weights_f.clamp_min(1e-12).log()).sum(dim=0)
+            ent_norm = ent / math.log(float(n_blk))
+            stats_out.append(
+                {
+                    "n_blk": float(n_blk),
+                    "ent_norm": float(ent_norm.mean().item()),
+                    "max_w": float(weights_f.max(dim=0).values.mean().item()),
+                    "b0_w": float(weights_f[0].mean().item()),
+                    "last_w": float(weights_f[-1].mean().item()),
+                }
+            )
+    return (weights_f.to(v.dtype).unsqueeze(-1) * v).sum(dim=0)
 
 
 class LatentMoEBlock(nn.Module):
@@ -1181,7 +1198,12 @@ class LatentMoEForCausalLM(PreTrainedModel):
             elif layer.is_moe and layer.latent_down is not None:
                 r = layer.routed_dim
                 nn.init.normal_(layer.latent_down.weight, std=c.hidden_size ** -0.5)
-                if layer.latent_up_norm:
+                use_stable_init = (
+                    layer.latent_up_norm
+                    if c.moe_latent_stable_init is None
+                    else bool(c.moe_latent_stable_init)
+                )
+                if use_stable_init:
                     # Input to latent_up is RMS-normalized (unit RMS), so match res_std scale directly
                     nn.init.normal_(layer.latent_up.weight, std=res_std * (2.0 / math.sqrt(r)))
                     for expand, reduce in zip(layer.expand, layer.reduce):
@@ -1428,7 +1450,13 @@ class LatentMoEForCausalLM(PreTrainedModel):
                 v4_feats = torch.stack(feats_seq, dim=-1)  # [B, T, 6 or 14]
         return weights_list, has_match_list, v4_feats
 
-    def distributions(self, ids: torch.Tensor, aux: bool = False, router_row_weights: torch.Tensor | None = None):
+    def distributions(
+        self,
+        ids: torch.Tensor,
+        aux: bool = False,
+        router_row_weights: torch.Tensor | None = None,
+        attnres_stats_out: list[dict[str, float]] | None = None,
+    ):
         c = self.config
         b, t = ids.shape
         eos = c.eos_token_id
@@ -1530,7 +1558,7 @@ class LatentMoEForCausalLM(PreTrainedModel):
             partial: torch.Tensor | None = None
             blk_sz = max(1, c.num_hidden_layers // max(1, c.attnres_blocks))
             for idx_l, layer in enumerate(self.layers):
-                h_in = _attnres_read(blocks, partial, self.attnres_q_attn[idx_l])
+                h_in = _attnres_read(blocks, partial, self.attnres_q_attn[idx_l], stats_out=attnres_stats_out)
                 if idx_l >= 1 and u_ple is not None and self.lex_ple_gates is not None:
                     g_ple = torch.sigmoid(self.lex_ple_gates[idx_l - 1](rms_norm(h_in)) - 2.0)
                     ple_d = self.lex_ple_ups[idx_l - 1](u_ple * g_ple)
@@ -1554,7 +1582,7 @@ class LatentMoEForCausalLM(PreTrainedModel):
                 a_out, v0 = layer.attn_delta(h_in + layer.mix.to(h_in.dtype) * start, cos, sin, v0, attn_mask, doc)
                 partial = a_out if partial is None else (partial + a_out)
 
-                h_mlp_in = _attnres_read(blocks, partial, self.attnres_q_mlp[idx_l])
+                h_mlp_in = _attnres_read(blocks, partial, self.attnres_q_mlp[idx_l], stats_out=attnres_stats_out)
                 m_out, bl = layer.moe_delta(h_mlp_in, doc, tok_bal_w=tok_bal_w)
                 partial = partial + m_out
                 if layer.is_moe:
@@ -1563,7 +1591,7 @@ class LatentMoEForCausalLM(PreTrainedModel):
                 if (idx_l + 1) % blk_sz == 0 and (idx_l + 1) < c.num_hidden_layers:
                     blocks.append(partial)
                     partial = None
-            h = _attnres_read(blocks, partial, self.attnres_q_out)
+            h = _attnres_read(blocks, partial, self.attnres_q_out, stats_out=attnres_stats_out)
         else:
             for idx_l, layer in enumerate(self.layers):
                 if idx_l >= 1 and u_ple is not None and self.lex_ple_gates is not None:
@@ -1746,6 +1774,35 @@ class LatentMoEForCausalLM(PreTrainedModel):
             loss = loss + (self.config.z_loss_weight * z_loss_scale) * log_z.square().mean()
         return loss, tok_nll.detach()
 
+    @torch.no_grad()
+    def collect_attnres_diagnostics(self, ids: torch.Tensor) -> dict[str, object] | None:
+        """Low-overhead diagnostic pass (eval/no_grad on 1-row slice) measuring depth-mixing weights & entropy."""
+        if not self.config.block_attnres:
+            return None
+        was_training = self.training
+        self.eval()
+        stats_list: list[dict[str, float]] = []
+        try:
+            self.distributions(ids, aux=False, attnres_stats_out=stats_list)
+        finally:
+            self.train(was_training)
+        if not stats_list:
+            return None
+        ents = [s["ent_norm"] for s in stats_list]
+        max_ws = [s["max_w"] for s in stats_list]
+        b0_ws = [s["b0_w"] for s in stats_list]
+        last_ws = [s["last_w"] for s in stats_list]
+        return {
+            "n_reads": len(stats_list),
+            "mix_ent_norm_mean": round(sum(ents) / len(ents), 4),
+            "mix_ent_norm_min": round(min(ents), 4),
+            "mix_max_w_mean": round(sum(max_ws) / len(max_ws), 4),
+            "mix_max_w_max": round(max(max_ws), 4),
+            "mix_b0_w_mean": round(sum(b0_ws) / len(b0_ws), 4),
+            "mix_last_w_mean": round(sum(last_ws) / len(last_ws), 4),
+            "layer_ent_norm": [round(e, 3) for e in ents],
+        }
+
     def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None, **_):
         logits, copy_list, mix_probs, null_list, suffix_pkg = self.distributions(input_ids, aux=False)
         w_list, cont_toks = suffix_pkg
@@ -1802,7 +1859,9 @@ PRESETS = {
     # Exp 2: Null Experts / AdaMoE (arXiv:2406.13233) — 128 real + 32 null (0 FLOP), top-15 => exact 12.0 real/tok mean
     "latentmoe_null_mini":      (128, 128, 15, 256, 768, 512, 12, 512, 4, 65536, 64, 32),
     # Exp 3: Block Attention Residuals (arXiv:2603.15031) — 4 blocks of 3 layers replacing static unet_skips
-    "latentmoe_attnres_mini":   (128, 128, 12, 256, 768, 512, 12, 512, 4, 65536, 64, 32),
+    "latentmoe_attnres_mini":        (128, 128, 12, 256, 768, 512, 12, 512, 4, 65536, 64, 32),
+    # Exp 3B: Block AttnRes + ONLY pre-W_up RMSNorm (preserving SplineKAN-7, m=256, sh=768, weighted balance & LR)
+    "latentmoe_attnres_upnorm_mini": (128, 128, 12, 256, 768, 512, 12, 512, 4, 65536, 64, 32),
 }
 
 
@@ -1814,7 +1873,8 @@ def make_preset_config(name: str, *, moe_latent_norm: bool = False) -> LatentMoE
     is_stable = name.startswith("stable_")
     is_mh4 = name == "latentmoe_mh4_mini"
     is_null = name == "latentmoe_null_mini"
-    is_attnres = name == "latentmoe_attnres_mini"
+    is_attnres = name in ("latentmoe_attnres_mini", "latentmoe_attnres_upnorm_mini")
+    use_up_norm = is_stable or (name == "latentmoe_attnres_upnorm_mini")
     return LatentMoEConfig(
         hidden_size=hidden,
         num_hidden_layers=layers,
@@ -1850,7 +1910,8 @@ def make_preset_config(name: str, *, moe_latent_norm: bool = False) -> LatentMoE
         moe_layers=tuple(range(layers)),
         moe_latent_dim=latent,
         moe_latent_norm=moe_latent_norm,
-        moe_latent_up_norm=is_stable,
+        moe_latent_up_norm=use_up_norm,
+        moe_latent_stable_init=is_stable,
         moe_quantile_balance=is_stable,
         moe_experts=experts,
         moe_topk=topk,

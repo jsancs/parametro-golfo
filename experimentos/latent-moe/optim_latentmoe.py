@@ -34,9 +34,11 @@ def _split_matrix_and_adam_params(
     wd_pairs: float,
     wd_head: float,
     separate_sparse_pairs: bool = False,
+    lr_attnres_q: float | None = None,
 ):
     matrix_params: list[tuple[str, torch.nn.Parameter]] = []
     adam_buckets: dict[tuple[float, float, bool], list[torch.nn.Parameter]] = {}
+    eff_lr_attnres_q = lr_scalar if lr_attnres_q is None else float(lr_attnres_q)
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -56,9 +58,11 @@ def _split_matrix_and_adam_params(
             matrix_params.append((name, p))
         else:
             is_sparse_pair = name in ("pairs_a.weight", "pairs_b.weight") or name.startswith("lex_v4_embs.")
-            if name.endswith(".mh_router"):
+            if name.startswith("attnres_q_"):
+                lr, wd = eff_lr_attnres_q, 0.0
+            elif name.endswith(".mh_router"):
                 lr, wd = lr_head, 0.0
-            elif p.ndim != 2 or name.startswith("attnres_q_") or ".canon_" in name or ".spline_coeff" in name or ".expert_splines." in name:
+            elif p.ndim != 2 or ".canon_" in name or ".spline_coeff" in name or ".expert_splines." in name:
                 lr, wd = lr_scalar, 0.0
             elif name == "tokens.weight":
                 lr, wd = lr_tokens, wd_tokens
@@ -143,6 +147,8 @@ class AdEMAMixOptim:
     def state_dict(self) -> dict:
         return {
             "step_count": self.step_count,
+            "group_sizes": [len(g["params"]) for g in self.param_groups],
+            "param_shapes": [list(p.shape) for p in self._params_flat],
             "state": {
                 idx: {k: v.detach().cpu() for k, v in st.items()}
                 for idx, st in self.state.items()
@@ -150,10 +156,26 @@ class AdEMAMixOptim:
         }
 
     def load_state_dict(self, sd: dict, device: str):
+        cur_groups = [len(g["params"]) for g in self.param_groups]
+        cur_shapes = [list(p.shape) for p in self._params_flat]
+        if "group_sizes" in sd and list(sd["group_sizes"]) != cur_groups:
+            raise ValueError(
+                f"AdEMAMix group_sizes mismatch on resume/branch: snapshot={sd['group_sizes']} vs current={cur_groups}"
+            )
+        if "param_shapes" in sd and [list(s) for s in sd["param_shapes"]] != cur_shapes:
+            raise ValueError("AdEMAMix param_shapes mismatch on resume/branch (incompatible preset or LR grouping)")
+        if len(sd["state"]) != len(self._params_flat):
+            raise ValueError(
+                f"AdEMAMix state size mismatch: snapshot={len(sd['state'])} vs current={len(self._params_flat)}"
+            )
         self.step_count = int(sd["step_count"])
         for idx, st in sd["state"].items():
             ii = int(idx)
             for k, v in st.items():
+                if tuple(v.shape) != tuple(self.state[ii][k].shape):
+                    raise ValueError(
+                        f"AdEMAMix state[{ii}][{k}] shape mismatch: snapshot={tuple(v.shape)} vs current={tuple(self.state[ii][k].shape)}"
+                    )
                 self.state[ii][k].copy_(v.to(device))
 
     @torch.no_grad()
@@ -208,6 +230,7 @@ class NorMuonV4Optim:
         lr_pairs: float = 0.006,
         lr_head: float = 0.0015,
         lr_scalar: float = 0.006,
+        lr_attnres_q: float | None = None,
         wd_matrix: float = 0.025,
         wd_tokens: float = 0.0,
         wd_pairs: float = 0.0,
@@ -258,6 +281,7 @@ class NorMuonV4Optim:
                 wd_pairs,
                 wd_head,
                 separate_sparse_pairs=True,
+                lr_attnres_q=lr_attnres_q,
             )
             self.ademamix = AdEMAMixOptim(
                 dense_groups,
@@ -273,7 +297,15 @@ class NorMuonV4Optim:
             )
         else:
             matrix_params, adam_groups = _split_matrix_and_adam_params(
-                model, lr_tokens, lr_pairs, lr_head, lr_scalar, wd_tokens, wd_pairs, wd_head
+                model,
+                lr_tokens,
+                lr_pairs,
+                lr_head,
+                lr_scalar,
+                wd_tokens,
+                wd_pairs,
+                wd_head,
+                lr_attnres_q=lr_attnres_q,
             )
             self.ademamix = None
             self.adam = torch.optim.AdamW(adam_groups, betas=(0.9, beta2), fused=is_cuda)
@@ -346,6 +378,7 @@ class NorMuonV4Optim:
     def state_dict(self) -> dict:
         return {
             "kind": "normuon_v4",
+            "adam_group_sizes": [len(g["params"]) for g in self.adam.param_groups] if self.adam is not None else None,
             "adam": self.adam.state_dict() if self.adam is not None else None,
             "ademamix": self.ademamix.state_dict() if self.ademamix is not None else None,
             "buffers": [b.detach().cpu() for b in self.buffers],
@@ -354,6 +387,12 @@ class NorMuonV4Optim:
 
     def load_state_dict(self, state: dict, device: str):
         if self.adam is not None and state.get("adam") is not None:
+            saved_gs = state.get("adam_group_sizes")
+            cur_gs = [len(g["params"]) for g in self.adam.param_groups]
+            if saved_gs is not None and list(saved_gs) != cur_gs:
+                raise ValueError(
+                    f"AdamW group_sizes mismatch on resume/branch: snapshot={saved_gs} vs current={cur_gs}"
+                )
             self.adam.load_state_dict(state["adam"])
         if self.ademamix is not None and state.get("ademamix") is not None:
             self.ademamix.load_state_dict(state["ademamix"], device)

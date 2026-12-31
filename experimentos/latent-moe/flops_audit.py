@@ -50,6 +50,7 @@ def audit_flops(
     seq_len: int,
     device: str,
     use_ema: bool = True,
+    diag_steps: int = 0,
 ) -> dict:
     c = net.config
     p_info = count_model_params(net)
@@ -92,8 +93,25 @@ def audit_flops(
     idx_flops = 16 * tokens * n_lex_idx
     rosa_mult = (2 if getattr(c, "rosa_mid_canon", False) else 1) if getattr(c, "rosa_layer0", False) else 0
     rosa_flops = rosa_mult * 64 * seq_len * tokens
+    # Elementwise pre-W_up RMSNorm (not tracked by FlopCounterMode): ~4r fwd + ~8r bwd = 12r FLOPs/tok/MoE layer
+    pre_up_rmsnorm_flops = (
+        12 * len(c.moe_layers) * c.moe_latent_dim * tokens
+        if (getattr(c, "moe_latent_up_norm", False) and c.moe_latent_dim > 0)
+        else 0
+    )
+    # Periodic 1-row forward-only diagnostic pass on log steps (ceil(row_flops_causal / 3) per diag step)
+    attnres_diag_flops = ((row_flops_causal + 2) // 3) * int(diag_steps) if diag_steps > 0 else 0
 
-    flops_extended = model_and_attn_flops + canon_flops + opt_flops + ema_flops + idx_flops + rosa_flops
+    flops_extended = (
+        model_and_attn_flops
+        + canon_flops
+        + opt_flops
+        + ema_flops
+        + idx_flops
+        + rosa_flops
+        + pre_up_rmsnorm_flops
+        + attnres_diag_flops
+    )
     flops_6nd = 6 * n_act * tokens
 
     return {
@@ -116,5 +134,8 @@ def audit_flops(
             "optimizer": opt_flops,
             "ema": ema_flops,
             "lexical_indices": idx_flops,
+            "pre_up_rmsnorm": pre_up_rmsnorm_flops,
+            "attnres_diagnostics": attnres_diag_flops,
+            "attnres_diag_steps": int(diag_steps),
         },
     }
